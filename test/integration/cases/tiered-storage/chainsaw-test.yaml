@@ -4,9 +4,11 @@ metadata:
   name: tiered-storage
 spec:
   description: |
-    End-to-end verification of tiered storage (engine parameter coldStorage).
-    a. SeaweedFS + BackupStorage + standalone Instance with coldStorage: the S3 disk, its
-       cache disk and the "tiered" policy (volumes hot, cold) exist.
+    End-to-end verification of tiered storage (engine parameter tieredStorage).
+    a. SeaweedFS + BackupStorage + standalone Instance with tiers "default" (the data volume
+       and one more), "warm" on two volumes of its own and "cold" on S3: the disks and the
+       "tiered" policy (volumes default, warm, cold) exist, a part moves to warm, and a
+       table on the default policy switches to tiered.
     b. A table on the tiered policy with a TTL moves its old part to the cold volume while
        the new part stays on the default disk; all rows stay readable.
     c. The cold part's objects are in the bucket under <namespace>/<instance>/cold/.
@@ -55,7 +57,20 @@ spec:
               disks=$(ch "SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.disks WHERE name IN ('s3_cold', 's3_cold_cache')")
               [ "$disks" = "s3_cold,s3_cold_cache" ] || { echo "expected disks s3_cold,s3_cold_cache, got: $disks" >&2; exit 1; }
               vols=$(ch "SELECT arrayStringConcat(groupArray(volume_name), ',') FROM (SELECT volume_name FROM system.storage_policies WHERE policy_name = 'tiered' ORDER BY volume_priority)")
-              [ "$vols" = "hot,cold" ] || { echo "expected policy tiered with volumes hot,cold, got: $vols" >&2; exit 1; }
+              [ "$vols" = "default,warm,cold" ] || { echo "expected policy tiered with volumes default,warm,cold, got: $vols" >&2; exit 1; }
+              hot=$(ch "SELECT toString(disks) FROM system.storage_policies WHERE policy_name = 'tiered' AND volume_name = 'default'")
+              [ "$hot" = "['default','default_1']" ] || { echo "expected volume default on disks default,default_1, got: $hot" >&2; exit 1; }
+              ch "CREATE TABLE IF NOT EXISTS default.p (v UInt64) ENGINE = MergeTree ORDER BY v"
+              ch "ALTER TABLE default.p MODIFY SETTING storage_policy = 'tiered'"
+              warm=$(ch "SELECT toString(disks) FROM system.storage_policies WHERE policy_name = 'tiered' AND volume_name = 'warm'")
+              [ "$warm" = "['warm','warm_1']" ] || { echo "expected volume warm on disks warm,warm_1, got: $warm" >&2; exit 1; }
+              path=$(ch "SELECT path FROM system.disks WHERE name = 'warm_1'")
+              [ "$path" = "/var/lib/clickhouse/tier_warm_1/" ] || { echo "expected disk warm_1 on its volume, got: $path" >&2; exit 1; }
+              ch "CREATE TABLE IF NOT EXISTS default.w (v UInt64) ENGINE = MergeTree ORDER BY v SETTINGS storage_policy = 'tiered'"
+              ch "INSERT INTO default.w SELECT number FROM numbers(10)"
+              ch "ALTER TABLE default.w MOVE PARTITION tuple() TO VOLUME 'warm'"
+              disk=$(ch "SELECT arrayStringConcat(groupUniqArray(disk_name), ',') FROM system.parts WHERE database = 'default' AND table = 'w' AND active")
+              case "$disk" in warm|warm_1) ;; *) echo "expected the part on volume warm, got: $disk" >&2; exit 1 ;; esac
 
     - name: scenario-b-ttl-moves-old-part
       catch:

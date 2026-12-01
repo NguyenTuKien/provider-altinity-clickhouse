@@ -158,7 +158,7 @@ func ensureBackupInfra(c *controller.Context) error {
 			DisableCertVerification: disableCertVerification,
 		},
 	}
-	if coldStorageParams(c) != nil {
+	if hasS3Tier(c) {
 		cfg.S3.ObjectDiskPath = objectDiskPath
 	}
 	yamlData, err := yaml.Marshal(cfg)

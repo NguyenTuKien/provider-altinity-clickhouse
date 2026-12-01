@@ -185,7 +185,7 @@ func (p *Provider) sync(c *controller.Context) error {
 	}
 
 	// Wait here, not in buildCHI: wrapped wait errors are not recognised.
-	if _, err := resolveColdStorage(c); err != nil {
+	if _, err := resolveS3Tiers(c); err != nil {
 		return err
 	}
 
@@ -571,6 +571,10 @@ func buildCHIWired(c *controller.Context, replicasCount int, keeper keeperWiring
 	if err != nil {
 		return nil, err
 	}
+	tierMounts, tierClaims, err := applyStorageTiers(c, settings, storageSize)
+	if err != nil {
+		return nil, err
+	}
 
 	container := corev1.Container{
 		Name:  "clickhouse",
@@ -579,7 +583,8 @@ func buildCHIWired(c *controller.Context, replicasCount int, keeper keeperWiring
 		Ports: []corev1.ContainerPort{
 			{Name: common.MetricsPortName, ContainerPort: common.MetricsPort, Protocol: corev1.ProtocolTCP},
 		},
-		Resources: resources,
+		Resources:    resources,
+		VolumeMounts: tierMounts,
 	}
 
 	pvcSpec := corev1.PersistentVolumeClaimSpec{
@@ -625,11 +630,11 @@ func buildCHIWired(c *controller.Context, replicasCount int, keeper keeperWiring
 				ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: podAnnotations},
 				Spec:       podSpec,
 			}},
-			VolumeClaimTemplates: []chiv1.VolumeClaimTemplate{{
+			VolumeClaimTemplates: append([]chiv1.VolumeClaimTemplate{{
 				Name:              common.DataVolumeClaimTemplateName,
 				StorageManagement: storageManagement(c),
 				Spec:              pvcSpec,
-			}},
+			}}, tierClaims...),
 		},
 		// The operator only sleeps this long after a ConfigMap change (default 10 s), while
 		// the kubelet takes up to about a minute to update the mounted files. Shorter, the
@@ -642,16 +647,6 @@ func buildCHIWired(c *controller.Context, replicasCount int, keeper keeperWiring
 	_ = c.TryDecodeComponentParameters(engine, &params)
 	spec.Configuration.Profiles = applyQueryLimits(settings,
 		resolveQueryLimits(params.QueryLimits, resources.Limits[corev1.ResourceMemory]))
-	if p := coldStorageParams(c); p != nil {
-		bs, err := resolveColdStorage(c)
-		if err != nil {
-			return nil, err
-		}
-		if err := applyColdStorage(settings, bs, p, c.Instance().Namespace, c.Name(), storageSize); err != nil {
-			return nil, err
-		}
-	}
-
 	if settings != nil {
 		spec.Configuration.Settings = settings
 	}

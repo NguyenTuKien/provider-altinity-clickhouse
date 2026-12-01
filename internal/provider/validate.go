@@ -102,26 +102,39 @@ func (p *Provider) ValidateReferences(c *controller.Context) (field.ErrorList, e
 	if err != nil {
 		return nil, err
 	}
-	coldErrs, err := validateColdStorageRef(c)
+	tierErrs, err := validateStorageTierRefs(c)
 	if err != nil {
 		return nil, err
 	}
-	return slices.Concat(errs, engineErrs, keeperErrs, coldErrs), nil
+	return slices.Concat(errs, engineErrs, keeperErrs, tierErrs), nil
 }
 
-// validateColdStorageRef reports a coldStorage that names a missing
-// BackupStorage, so the Instance shows it instead of staying Ready while sync
-// waits for it.
-func validateColdStorageRef(c *controller.Context) (field.ErrorList, error) {
-	p := coldStorageParams(c)
-	if p == nil {
-		return nil, nil
+// validateStorageTierRefs reports an S3 tier that names a
+// missing BackupStorage, so the Instance shows it instead of staying Ready
+// while sync waits for it.
+func validateStorageTierRefs(c *controller.Context) (field.ErrorList, error) {
+	params := engineParams(c)
+	refs := map[*field.Path]string{}
+	for i, t := range params.TieredStorage {
+		tp := enginePath.Child("parameters", "tieredStorage").Index(i)
+		if t.StorageRef != "" {
+			refs[tp.Child("storageRef")] = t.StorageRef
+		}
+		for j, ref := range t.StorageRefs {
+			refs[tp.Child("storageRefs").Index(j)] = ref
+		}
 	}
-	found, err := getOptional(c, &backupv1alpha1.BackupStorage{}, p.StorageRef)
-	if err != nil || found {
-		return nil, err
+	var errs field.ErrorList
+	for path, ref := range refs {
+		found, err := getOptional(c, &backupv1alpha1.BackupStorage{}, ref)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			errs = append(errs, field.NotFound(path, ref))
+		}
 	}
-	return field.ErrorList{field.NotFound(enginePath.Child("parameters", "coldStorage", "storageRef"), p.StorageRef)}, nil
+	return errs, nil
 }
 
 // validateEngine checks the engine's resources, replicas, parameters and
@@ -170,7 +183,7 @@ func validateEngine(instance *corev1alpha1.Instance, engine corev1alpha1.Compone
 	}
 	errs = append(errs, validateQueryLimits(paramsPath.Child("queryLimits"), params.QueryLimits,
 		resolveResources(engine).Limits[corev1.ResourceMemory])...)
-	errs = append(errs, validateColdStorage(paramsPath.Child("coldStorage"), params.ColdStorage)...)
+	errs = append(errs, validateStorageTiers(paramsPath.Child("tieredStorage"), params)...)
 
 	errs = append(errs, validateExposure(enginePath, params.LoadBalancerSourceRanges, params.ExternalPorts)...)
 	if params.ExternalPorts == common.ExternalPortsTLS && params.TLS != nil && !strings.EqualFold(params.TLS.Enabled, common.TLSEnabled) {
@@ -313,6 +326,8 @@ func validateTransitions(spec *corev1alpha1.ProviderSpec, in, old *corev1alpha1.
 	_, class := resolveStorage(in.Spec.Components[common.ComponentEngine])
 	_, oldClass := resolveStorage(old.Spec.Components[common.ComponentEngine])
 	errs = append(errs, validateStorageClassTransition(enginePath.Child("storage", "storageClass"), oldClass, class)...)
+	errs = append(errs, validateStorageTierTransition(enginePath.Child("parameters", "tieredStorage"),
+		instanceEngineParams(in), instanceEngineParams(old))...)
 	errs = append(errs, validateVersionTransition(spec, common.ComponentEngine, in, old)...)
 	if !usesKeeperType(old.GetTopologyType()) {
 		return errs
@@ -325,6 +340,16 @@ func validateTransitions(spec *corev1alpha1.ProviderSpec, in, old *corev1alpha1.
 	}
 	errs = append(errs, validateStorageClassTransition(keeperPath.Child("storage", "storageClass"), oldClass, class)...)
 	return append(errs, validateVersionTransition(spec, common.ComponentKeeper, in, old)...)
+}
+
+// instanceEngineParams decodes the engine parameters of an Instance; the
+// runtime has checked them against their schema.
+func instanceEngineParams(in *corev1alpha1.Instance) components.ClickHouseParameters {
+	var params components.ClickHouseParameters
+	if engine := in.Spec.Components[common.ComponentEngine]; engine.Parameters != nil {
+		_ = json.Unmarshal(engine.Parameters.Raw, &params)
+	}
+	return params
 }
 
 // keeperStorageClass returns the StorageClass a new Keeper gets: its own,
@@ -435,11 +460,16 @@ func validateDeployedEngine(c *controller.Context) (field.ErrorList, error) {
 	if current := dataVolumeClaimTemplate(chi); current != nil {
 		size, _ := resolveStorage(engine)
 		errs, err = validateResize(c, enginePath.Child("storage", "size"), current, size,
-			client.MatchingLabels{common.LabelCHIName: c.Name()})
+			client.MatchingLabels{common.LabelCHIName: c.Name()}, common.DataVolumeClaimTemplateName+"-")
 		if err != nil {
 			return nil, err
 		}
 	}
+	tierErrs, err := validateDeployedTiers(c, chi)
+	if err != nil {
+		return nil, err
+	}
+	errs = append(errs, tierErrs...)
 	// A version that does not resolve is reported by Sync.
 	if image, err := resolveImage(c, common.ComponentEngine, engine); err == nil {
 		errs = append(errs, validateDowngrade(imageSourcePath(c.Instance(), common.ComponentEngine), currentEngineImage(chi), image)...)
@@ -482,7 +512,7 @@ func validateDeployedKeeper(c *controller.Context) (field.ErrorList, error) {
 				"cannot change from %s to %s", describeStorageClass(current.Spec.StorageClassName), describeStorageClass(class))))
 		}
 		resizeErrs, err := validateResize(c, keeperPath.Child("storage", "size"), current, size,
-			client.MatchingLabels{common.LabelCHKName: keeperCRName(c.Name())})
+			client.MatchingLabels{common.LabelCHKName: keeperCRName(c.Name())}, "")
 		if err != nil {
 			return nil, err
 		}
@@ -504,6 +534,9 @@ func validateResize(
 	current *chiv1.VolumeClaimTemplate,
 	size resource.Quantity,
 	selector client.MatchingLabels,
+	// pvcPrefix keeps the volumes of one claim template: a StatefulSet names
+	// them <template>-<pod>.
+	pvcPrefix string,
 ) (field.ErrorList, error) {
 	currentSize, ok := current.Spec.Resources.Requests[corev1.ResourceStorage]
 	if !ok || size.Cmp(currentSize) == 0 {
@@ -519,7 +552,7 @@ func validateResize(
 	}
 	checked := map[string]bool{}
 	for _, pvc := range pvcs.Items {
-		if pvc.Spec.StorageClassName == nil || checked[*pvc.Spec.StorageClassName] {
+		if !strings.HasPrefix(pvc.Name, pvcPrefix) || pvc.Spec.StorageClassName == nil || checked[*pvc.Spec.StorageClassName] {
 			continue
 		}
 		name := *pvc.Spec.StorageClassName
@@ -540,12 +573,49 @@ func validateResize(
 	return nil, nil
 }
 
+// validateDeployedTiers checks the size of each tier on a volume of its own
+// against its deployed claim template, as validateResize does.
+func validateDeployedTiers(c *controller.Context, chi *chiv1.ClickHouseInstallation) (field.ErrorList, error) {
+	var errs field.ErrorList
+	for i, t := range engineParams(c).TieredStorage {
+		tp := enginePath.Child("parameters", "tieredStorage").Index(i)
+		for j, d := range tierDisks(t) {
+			if t.Name == defaultTier && j == 0 {
+				continue // the data volume, checked as the engine storage
+			}
+			volume := tierVolume(diskName(t.Name, j))
+			current := volumeClaimTemplate(chi, volume)
+			size, err := resource.ParseQuantity(d.Size)
+			if current == nil || err != nil {
+				continue
+			}
+			path := tp.Child("size")
+			if t.Size == "" {
+				path = tp.Child("disks").Index(j - btoi(t.Name == defaultTier)).Child("size")
+			}
+			// A StatefulSet names the volumes <template>-<pod>; the pod name
+			// starts with "chi-", which keeps tier-warm-1-... out of tier-warm.
+			resizeErrs, err := validateResize(c, path, current, size,
+				client.MatchingLabels{common.LabelCHIName: c.Name()}, volume+"-chi-")
+			if err != nil {
+				return nil, err
+			}
+			errs = append(errs, resizeErrs...)
+		}
+	}
+	return errs, nil
+}
+
 func dataVolumeClaimTemplate(chi *chiv1.ClickHouseInstallation) *chiv1.VolumeClaimTemplate {
+	return volumeClaimTemplate(chi, common.DataVolumeClaimTemplateName)
+}
+
+func volumeClaimTemplate(chi *chiv1.ClickHouseInstallation, name string) *chiv1.VolumeClaimTemplate {
 	if chi.Spec.Templates == nil {
 		return nil
 	}
 	for i := range chi.Spec.Templates.VolumeClaimTemplates {
-		if chi.Spec.Templates.VolumeClaimTemplates[i].Name == common.DataVolumeClaimTemplateName {
+		if chi.Spec.Templates.VolumeClaimTemplates[i].Name == name {
 			return &chi.Spec.Templates.VolumeClaimTemplates[i]
 		}
 	}
