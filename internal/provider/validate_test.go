@@ -250,17 +250,17 @@ func TestValidate(t *testing.T) {
 			want:    []string{"spec.components[engine].parameters.queryLimits.maxMemoryUsage"},
 		},
 		{
-			name:    "cold storage",
+			name:    "tiered storage on S3",
 			fixture: standaloneFixture,
-			mutate:  engineParameters(`{"coldStorage":{"storageRef":"lake","cachePercent":20}}`),
+			mutate:  engineParameters(`{"tieredStorage":[{"name":"cold","storageRef":"lake","cachePercent":20}]}`),
 		},
 		{
-			name:    "cold storage without a storage and with an oversized cache",
+			name:    "S3 tier without a storage and with an oversized cache",
 			fixture: standaloneFixture,
-			mutate:  engineParameters(`{"coldStorage":{"storageRef":" ","cachePercent":80}}`),
+			mutate:  engineParameters(`{"tieredStorage":[{"name":"cold","storageRef":" ","cachePercent":80}]}`),
 			want: []string{
-				"spec.components[engine].parameters.coldStorage.storageRef",
-				"spec.components[engine].parameters.coldStorage.cachePercent",
+				"spec.components[engine].parameters.tieredStorage[0].storageRef",
+				"spec.components[engine].parameters.tieredStorage[0].cachePercent",
 			},
 		},
 		{
@@ -693,13 +693,13 @@ func TestValidateReferences(t *testing.T) {
 			want:     []string{"spec.version"},
 		},
 		{
-			name:     "cold storage names a missing BackupStorage",
-			instance: coldInstance(`{"coldStorage":{"storageRef":"missing"}}`),
-			want:     []string{"spec.components[engine].parameters.coldStorage.storageRef"},
+			name:     "S3 tier names a missing BackupStorage",
+			instance: coldInstance(`{"tieredStorage":[{"name":"cold","storageRef":"missing"}]}`),
+			want:     []string{"spec.components[engine].parameters.tieredStorage[0].storageRef"},
 		},
 		{
-			name:     "cold storage names an existing BackupStorage",
-			instance: coldInstance(`{"coldStorage":{"storageRef":"cold"}}`),
+			name:     "S3 tier names an existing BackupStorage",
+			instance: coldInstance(`{"tieredStorage":[{"name":"cold","storageRef":"cold"}]}`),
 			objects:  []client.Object{testBackupStorage("cold", "cold-creds", "lake", "https://s3.example.com", "us-east-1", nil, nil)},
 		},
 	}

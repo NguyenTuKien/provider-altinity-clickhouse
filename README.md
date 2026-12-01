@@ -78,7 +78,7 @@ Stateful workloads additionally report:
 | Storage expansion | ✅ | when the StorageClass allows volume expansion; growing volumes on one that does not is rejected |
 | Backups (on demand) | ✅ | operator-native (`executionMode: ProviderManaged`) via `clickhouse-backup`; one backup storage per Instance; see [Backups](#backups) |
 | Backups (scheduled) | ✅ | `spec.backup.storages[].schedules` → `ClickHouseBackupSchedule`; count retention only; see [Backups](#backups) |
-| Tiered storage (hot/cold) | ✅ | opt-in `tiered` storage policy: data volume (hot) + S3 disk with local cache (cold) from a `BackupStorage`; see [Tiered storage](#tiered-storage-hotcold) |
+| Tiered storage | ✅ | opt-in `tiered` storage policy: the data volume and more disks, then tiers on volumes of their own (e.g. HDD) or S3 from `BackupStorage`s; see [Tiered storage](#tiered-storage) |
 | Point-in-time recovery | ❌ | planned |
 | Restore | ✅ | from an OpenEverest `Backup` via `ClickHouseRestore`; see [Restore](#restore) |
 
@@ -251,41 +251,64 @@ engine `configuration` takes precedence over `serverMemoryPercent`. A `JOIN` who
 hash table exceeds `max_memory_usage` is cancelled, not spilled; use
 `SETTINGS join_algorithm = 'grace_hash'` (or `'auto'`) for such joins.
 
-### Tiered storage (hot/cold)
+### Tiered storage
 
-Keep recent data on the data volume and move old parts to S3-compatible object
-storage. Point `coldStorage` at a `BackupStorage` (its bucket, endpoint, region and
-credentials Secret are reused; cold data goes under `<namespace>/<instance>/cold/`):
+`tieredStorage` adds a storage policy `tiered` with the tiers as volumes, in order. The first is
+`default`: the data volume, plus the disks the tier adds (`disks`, `loadBalancing`); it is added
+when not set, and is named so that tables on the default policy can switch to `tiered`
+(`ALTER TABLE ... MODIFY SETTING storage_policy = 'tiered'`). The next tiers are each on volumes of their own per replica (`size`, optional `storageClass`, e.g.
+HDD after an SSD data volume) or on S3 (`storageRef` to a `BackupStorage`, whose bucket,
+endpoint, region and credentials Secret are reused; data under `<namespace>/<instance>/<name>/`):
 
 ```yaml
 spec:
   components:
     engine:
+      storage:
+        size: 100Gi
+        storageClass: ssd
       parameters:
-        coldStorage:
-          storageRef: clickhouse-cold   # BackupStorage in the Instance's namespace
-          cachePercent: 10              # local read cache, % of the engine storage size (1–50)
+        tieredStorage:
+          - name: default                 # optional: more SSD disks next to the data volume
+            disks:
+              - size: 100Gi
+                storageClass: ssd-b
+          - name: warm
+            size: 500Gi
+            storageClass: hdd
+          - name: cold
+            storageRef: clickhouse-cold   # BackupStorage in the Instance's namespace
+            cachePercent: 10              # local read cache, % of the engine storage size (1–50)
 ```
 
-The provider adds an S3 disk, a local cache disk in front of it and a storage policy
-`tiered` (volumes `hot` on the data volume, `cold` on S3). The default policy does not
-change: tables opt in, and a TTL moves their old parts:
+The default policy does not change: tables opt in (new ones with `SETTINGS`, existing ones with `ALTER TABLE ... MODIFY SETTING storage_policy`), and a TTL moves their old parts down:
 
 ```sql
 CREATE TABLE events (ts DateTime, payload String)
 ENGINE = MergeTree ORDER BY ts
-TTL ts + INTERVAL 30 DAY TO VOLUME 'cold'
+TTL ts + INTERVAL 7 DAY TO VOLUME 'warm', ts + INTERVAL 30 DAY TO VOLUME 'cold'
 SETTINGS storage_policy = 'tiered';
 ```
 
-- Credentials reach ClickHouse as environment variables from the BackupStorage's
+- A tier can spread over several volumes or buckets, which share its parts (a JBOD volume):
+  `disks: [{size, storageClass}, ...]` instead of `size`, each on storage with IOPS of its own,
+  or `storageRefs: [a, b]` instead of `storageRef` (the next buckets hold `<name>_1/`, ...; the
+  cache is split between them). `loadBalancing: least_used` sends new parts to the disk with the
+  most free space instead of in turn (`round_robin`), for disks of different sizes. Disks and
+  buckets can be added at the end, not removed or moved.
+- Volume tiers come before S3 tiers, and the S3 caches take at most 50% of the engine storage together.
+- A tier can be added, also between existing ones, and a volume tier can grow like the data
+  volume. Removing, reordering or switching a tier between volume and S3 is rejected: tables
+  with parts on it would no longer load.
+- Adding a volume tier adds a volume to the pods: they restart one at a time.
+- S3 credentials reach ClickHouse as environment variables from the BackupStorage's
   Secret; they are not written into the configuration.
-- Every replica keeps its own copy of the cold parts (zero-copy replication is off),
+- Every replica keeps its own copy of the S3 parts (zero-copy replication is off),
   so S3 holds one copy per replica.
-- Backups include cold parts: clickhouse-backup copies them under `object_disks/` in
+- Backups include S3 parts: clickhouse-backup copies them under `object_disks/` in
   the backup bucket.
-- Deleting the Instance does not delete the cold data in S3.
-- `verifyTLS: false` on the BackupStorage is not applied to the cold disk; use an
+- Deleting the Instance does not delete the data in S3.
+- `verifyTLS: false` on the BackupStorage is not applied to S3 tiers; use an
   endpoint with a trusted certificate.
 
 ### External access by name

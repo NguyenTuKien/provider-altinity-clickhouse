@@ -51,11 +51,16 @@ type ClickHouseParameters struct {
 	// fails with MEMORY_LIMIT_EXCEEDED or TIMEOUT_EXCEEDED instead of the pod
 	// being OOM-killed. Applied with defaults when omitted.
 	QueryLimits *QueryLimitsParameters `json:"queryLimits,omitempty"`
-	// ColdStorage adds an S3 disk and a storage policy "tiered" (volumes "hot"
-	// on the data volume, "cold" on S3) for tables that opt in with
-	// `SETTINGS storage_policy = 'tiered'` and move old data with
-	// `TTL ... TO VOLUME 'cold'`. The default policy is unchanged.
-	ColdStorage *ColdStorageParameters `json:"coldStorage,omitempty"`
+	// TieredStorage adds a storage policy "tiered" whose volumes are these
+	// tiers, in order: first "default", the data volume and the disks it adds
+	// (added when not set), then each on volumes of its own, e.g. HDD after
+	// SSD, or on S3. Tables opt in with
+	// `SETTINGS storage_policy = 'tiered'` and move data down with
+	// `TTL ... TO VOLUME '<name>'`; the default policy is unchanged. Tiers can
+	// be added, also between existing ones, but not removed, reordered or
+	// changed between volume and S3: tables with parts on them would no longer
+	// load.
+	TieredStorage []StorageTierParameters `json:"tieredStorage,omitempty"`
 	// LoadBalancerSourceRanges limits a LoadBalancer exposure to these client
 	// addresses: comma-separated CIDRs such as "203.0.113.0/24,198.51.100.7/32",
 	// so the Instance form can edit them; empty lets anyone in. The platform
@@ -93,15 +98,48 @@ type QueryLimitsParameters struct {
 	SpillToDisk string `json:"spillToDisk,omitempty"`
 }
 
-// ColdStorageParameters configures the S3 tier of the "tiered" storage policy.
-type ColdStorageParameters struct {
-	// StorageRef names a BackupStorage (backup.openeverest.io) in the
-	// Instance's namespace whose S3 bucket, endpoint and credentials hold the
-	// cold data, under <namespace>/<instance>/cold/.
-	StorageRef string `json:"storageRef"`
+// StorageTierParameters is one volume of the "tiered" storage policy: set
+// size or disks for volumes of its own, or storageRef or storageRefs for S3.
+type StorageTierParameters struct {
+	// Name is the volume name in the policy, used by TTL ... TO VOLUME:
+	// lowercase letters and digits, starting with a letter, at most 16
+	// characters. "default" is only the first tier: the data volume
+	// (spec.components[engine].storage) plus its disks.
+	Name string `json:"name"`
+	// Size of the tier's volume on each replica, as a Kubernetes quantity
+	// such as "500Gi": a tier on one volume. Use disks for several.
+	Size string `json:"size,omitempty"`
+	// StorageClass of the volume set by size; the cluster default when empty.
+	StorageClass string `json:"storageClass,omitempty"`
+	// Disks puts the tier on several volumes per replica, which share its
+	// parts: each on storage with IOPS of its own, e.g. another StorageClass.
+	// Disks can be added at the end, not removed.
+	Disks []TierDiskParameters `json:"disks,omitempty"`
+	// StorageRef names a BackupStorage in the Instance's namespace whose S3
+	// bucket holds the tier, under <namespace>/<instance>/<name>/.
+	StorageRef string `json:"storageRef,omitempty"`
+	// StorageRefs puts the tier on several BackupStorages, which share its
+	// parts; the first holds it under <namespace>/<instance>/<name>/, the next
+	// ones under <name>_1/, <name>_2/... They can be added at the end, not
+	// removed or changed.
+	StorageRefs []string `json:"storageRefs,omitempty"`
 	// CachePercent is the share of the engine's storage size used as a local
-	// read cache for cold data, from 1 to 50. Default 10.
+	// read cache for an S3 tier, from 1 to 50, split between its
+	// BackupStorages. Default 10. The caches of all S3 tiers together take at
+	// most 50.
 	CachePercent int `json:"cachePercent,omitempty"`
+	// LoadBalancing chooses the disk of the tier a new part goes to:
+	// "round_robin" (default) in turn, or "least_used" the one with the most
+	// free space, for disks of different sizes.
+	LoadBalancing string `json:"loadBalancing,omitempty"`
+}
+
+// TierDiskParameters is one volume of a tier.
+type TierDiskParameters struct {
+	// Size of the volume on each replica, as a Kubernetes quantity such as "500Gi".
+	Size string `json:"size"`
+	// StorageClass of the volume; the cluster default when empty.
+	StorageClass string `json:"storageClass,omitempty"`
 }
 
 // TLSParameters configures TLS for client connections to ClickHouse.

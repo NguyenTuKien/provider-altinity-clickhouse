@@ -22,5 +22,13 @@ spec:
       storage:
         size: 10Gi
       parameters:
-        coldStorage:
-          storageRef: itest-ch-ts-storage
+        tieredStorage:
+          - name: default
+            disks:
+              - size: 1Gi
+          - name: warm
+            disks:
+              - size: 1Gi
+              - size: 1Gi
+          - name: cold
+            storageRef: itest-ch-ts-storage
